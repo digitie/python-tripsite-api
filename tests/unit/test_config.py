@@ -1,4 +1,5 @@
 import dataclasses
+import os
 import threading
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from tripsite_api.config import (
     SecretStr,
     Settings,
     _env_bool,
+    _env_int,
     credentials_for_site,
     has_credentials,
 )
@@ -158,7 +160,35 @@ def test_login_throttle_attempt_file_is_saved_with_0600_permissions(tmp_path: Pa
 
     attempt_file = tmp_path / "login_attempts_yanolja.json"
     assert attempt_file.exists()
-    assert oct(attempt_file.stat().st_mode & 0o777) == oct(0o600)
+    if os.name != "nt":
+        assert oct(attempt_file.stat().st_mode & 0o777) == oct(0o600)
+
+
+def test_login_throttle_preserves_cooldown_across_utc_midnight(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, min_login_interval_sec=60, max_login_attempts_per_day=5)
+    throttle = LoginThrottle("yanolja", settings)
+
+    # 10 seconds before UTC midnight
+    throttle.check_and_record(now=86_390.0)
+
+    # 10 seconds after UTC midnight: daily count resets, but cooldown must still hold
+    with pytest.raises(LoginFailedError):
+        throttle.check_and_record(now=86_410.0)
+
+
+def test_login_throttle_rejects_path_traversal_site(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        LoginThrottle("../evil", _settings(tmp_path))
+
+
+def test_env_int_rejects_invalid_and_negative_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRIPSITE_NAV_TIMEOUT_MS", "not-an-int")
+    with pytest.raises(ValueError, match="TRIPSITE_NAV_TIMEOUT_MS"):
+        _env_int("TRIPSITE_NAV_TIMEOUT_MS", 15_000)
+
+    monkeypatch.setenv("TRIPSITE_NAV_TIMEOUT_MS", "-1")
+    with pytest.raises(ValueError, match="non-negative"):
+        _env_int("TRIPSITE_NAV_TIMEOUT_MS", 15_000)
 
 
 def test_login_throttle_survives_concurrent_attempts_without_losing_updates(tmp_path: Path) -> None:

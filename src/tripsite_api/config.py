@@ -3,13 +3,25 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import logging
 import os
+import re
+import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 from .errors import CredentialsNotConfiguredError, LoginFailedError
 
@@ -22,6 +34,46 @@ _ENV_PREFIX: dict[str, str] = {
     "yeogiotae": "YEOGIOTAE",
     "naver": "NAVER",
 }
+
+
+_PATH_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def validate_path_token(value: str, *, kind: str = "site") -> str:
+    """Validate that `value` is a safe single filename token (no path separators or `..`)."""
+    if not isinstance(value, str) or not _PATH_TOKEN_RE.fullmatch(value):
+        raise ValueError(f"Invalid {kind}: {value!r}. Must match [A-Za-z0-9_-]+.")
+    return value
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
+    """Atomically write bytes to `path` with restricted permissions from creation."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
+    """Atomically write UTF-8 text to `path` with restricted permissions from creation."""
+    atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
 
 
 def _require_known_site(site: str) -> str:
@@ -107,7 +159,13 @@ def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
-    return int(raw)
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}.") from None
+    if value < 0:
+        raise ValueError(f"Environment variable {name} must be non-negative, got {value}.")
+    return value
 
 
 @dataclass(frozen=True)
@@ -150,6 +208,7 @@ class LoginThrottle:
     """
 
     def __init__(self, site: str, settings: Settings) -> None:
+        validate_path_token(site, kind="site")
         self._site = site
         self._settings = settings
         self._path = settings.state_dir / f"login_attempts_{site}.json"
@@ -157,35 +216,57 @@ class LoginThrottle:
 
     def _load(self) -> dict:
         try:
-            return json.loads(self._path.read_text())
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return json.loads(self._path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError):
             return {"day": "", "count": 0, "last_attempt_ts": 0.0}
 
     def _save(self, data: dict) -> None:
-        self._path.write_text(json.dumps(data))
-        try:
-            self._path.chmod(0o600)
-        except OSError:
-            pass  # best effort; not fatal on filesystems without POSIX permissions
+        atomic_write_text(self._path, json.dumps(data), mode=0o600)
+
+    def _thread_lock(self) -> threading.Lock:
+        key = self._lock_path.resolve()
+        with _THREAD_LOCKS_GUARD:
+            lock = _THREAD_LOCKS.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                _THREAD_LOCKS[key] = lock
+            return lock
 
     @contextlib.contextmanager
     def _cross_process_lock(self):
         """Makes check_and_record's read-modify-write one atomic step across
-        processes (docs/DESIGN.md section 9: MCP server and `cli.py` share
-        TRIPSITE_STATE_DIR, so both may race to record a login attempt for the same
-        site at once).
+        threads and processes (docs/DESIGN.md section 9: MCP server and `cli.py`
+        share TRIPSITE_STATE_DIR, so both may race to record a login attempt for
+        the same site at once).
         """
         self._settings.state_dir.mkdir(parents=True, exist_ok=True)
-        with open(self._lock_path, "w") as lock_file:
-            try:
-                os.fchmod(lock_file.fileno(), 0o600)
-            except OSError:
-                pass
-            fcntl.flock(lock_file, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock_file, fcntl.LOCK_UN)
+        with self._thread_lock():
+            with open(self._lock_path, "a+b") as lock_file:
+                try:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(lock_file.fileno(), 0o600)
+                except OSError:
+                    pass
+                if fcntl is not None:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        fcntl.flock(lock_file, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    lock_file.seek(0)
+                    if lock_file.read(1) == b"":
+                        lock_file.write(b"0")
+                        lock_file.flush()
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                    try:
+                        yield
+                    finally:
+                        lock_file.seek(0)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:  # pragma: no cover
+                    yield
 
     def check_and_record(self, *, now: float | None = None) -> None:
         """Raise LoginFailedError if a new attempt would violate the cooldown or the
@@ -196,11 +277,12 @@ class LoginThrottle:
 
         with self._cross_process_lock():
             data = self._load()
+            last_attempt_ts = float(data.get("last_attempt_ts", 0.0))
             if data.get("day") != today:
-                data = {"day": today, "count": 0, "last_attempt_ts": 0.0}
+                data = {"day": today, "count": 0, "last_attempt_ts": last_attempt_ts}
 
-            elapsed = now - data.get("last_attempt_ts", 0.0)
-            if elapsed < self._settings.min_login_interval_sec:
+            elapsed = now - last_attempt_ts
+            if last_attempt_ts > 0.0 and elapsed < self._settings.min_login_interval_sec:
                 wait = self._settings.min_login_interval_sec - elapsed
                 raise LoginFailedError(
                     f"Re-login for site='{self._site}' attempted too soon; wait "

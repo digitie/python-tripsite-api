@@ -295,3 +295,59 @@ async def test_get_reservations_serializes_concurrent_callers_on_same_instance(
     assert first == [_FAKE_RESERVATION]
     assert second == [_FAKE_RESERVATION]
     assert client.max_concurrent_fetches_seen == 1
+
+
+async def test_get_reservations_cache_respects_limit_and_returns_copy(
+    tmp_path: Path, session: BrowserSession
+) -> None:
+    client = _FakeClient(
+        _CREDENTIALS,
+        session,
+        _settings(tmp_path, min_query_interval_sec=60),
+        initially_logged_in=True,
+    )
+    client._many_results = [_FAKE_RESERVATION] * 5
+
+    # Small limit first, then larger limit must NOT return the truncated 1-item cache
+    one = await client.get_reservations(limit=1)
+    assert len(one) == 1
+    assert client.fetch_calls == 1
+
+    # Mutating returned list must not corrupt cache
+    one.clear()
+
+    three = await client.get_reservations(limit=3)
+    assert len(three) == 3
+    assert client.fetch_calls == 2
+
+    # Smaller limit than cached (2 <= 3) can be served from cache and truncated to 2
+    two = await client.get_reservations(limit=2)
+    assert len(two) == 2
+    assert client.fetch_calls == 2
+
+    # Unbounded after bounded must re-fetch
+    all_items = await client.get_reservations(limit=None)
+    assert len(all_items) == 5
+    assert client.fetch_calls == 3
+
+
+async def test_get_reservations_rejects_non_positive_limit(
+    tmp_path: Path, session: BrowserSession
+) -> None:
+    client = _FakeClient(_CREDENTIALS, session, _settings(tmp_path), initially_logged_in=True)
+    with pytest.raises(ValueError):
+        await client.get_reservations(limit=0)
+    with pytest.raises(ValueError):
+        await client.get_reservations(limit=-5)
+
+
+async def test_dump_debug_artifacts_rejects_path_traversal_label(
+    tmp_path: Path, session: BrowserSession
+) -> None:
+    client = _FakeClient(_CREDENTIALS, session, _settings(tmp_path))
+    page = await session.new_page()
+    try:
+        with pytest.raises(ValueError):
+            await client._dump_debug_artifacts(page, label="../evil", mask_password=True)
+    finally:
+        await page.close()

@@ -8,7 +8,7 @@ import asyncio
 from typing import TYPE_CHECKING, Callable
 
 from .browser import BrowserSession
-from .config import SUPPORTED_SITES, Settings
+from .config import SUPPORTED_SITES, Settings, validate_path_token
 
 if TYPE_CHECKING:
     from .sites.base import BaseSiteClient
@@ -33,6 +33,7 @@ class SiteRegistry:
         self._creation_lock = asyncio.Lock()
 
     def lock_for(self, site: str) -> asyncio.Lock:
+        validate_path_token(site, kind="site")
         # Safe without a lock: dict lookup/insert here has no `await` in between, so
         # no other coroutine can interleave on this single-threaded event loop.
         if site not in self._locks:
@@ -40,6 +41,7 @@ class SiteRegistry:
         return self._locks[site]
 
     async def session_for(self, site: str) -> BrowserSession:
+        validate_path_token(site, kind="site")
         session = self._sessions.get(site)
         if session is not None:
             return session
