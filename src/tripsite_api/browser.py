@@ -14,6 +14,8 @@ from pathlib import Path
 
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
 
+from .config import atomic_write_text, validate_path_token
+
 logger = logging.getLogger(__name__)
 
 # Reuse the Chromium binary this environment already ships (see repo's session docs);
@@ -38,6 +40,7 @@ class BrowserSession:
         state_dir: Path,
         nav_timeout_ms: int = 15_000,
     ) -> None:
+        validate_path_token(site, kind="site")
         self.site = site
         self._headless = headless
         self._state_dir = state_dir
@@ -61,16 +64,38 @@ class BrowserSession:
         if self._context is not None:
             return
         self._state_dir.mkdir(parents=True, exist_ok=True)
-        self._playwright = await async_playwright().start()
-        launch_kwargs: dict = {"headless": self._headless}
-        if os.path.exists(_PREINSTALLED_CHROMIUM):
-            launch_kwargs["executable_path"] = _PREINSTALLED_CHROMIUM
-        self._browser = await self._playwright.chromium.launch(**launch_kwargs)
+        try:
+            self._playwright = await async_playwright().start()
+            launch_kwargs: dict = {"headless": self._headless}
+            if os.path.exists(_PREINSTALLED_CHROMIUM):
+                launch_kwargs["executable_path"] = _PREINSTALLED_CHROMIUM
+            self._browser = await self._playwright.chromium.launch(**launch_kwargs)
 
-        storage_state = str(self._storage_state_path) if self._storage_state_path.exists() else None
-        self._context = await self._browser.new_context(storage_state=storage_state)
-        self._context.set_default_navigation_timeout(self._nav_timeout_ms)
-        self._context.set_default_timeout(self._nav_timeout_ms)
+            storage_state: str | None = None
+            if self._storage_state_path.exists():
+                try:
+                    parsed = json.loads(self._storage_state_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        storage_state = str(self._storage_state_path)
+                    else:
+                        logger.warning(
+                            "Ignoring non-object storage_state for site=%s at %s",
+                            self.site,
+                            self._storage_state_path,
+                        )
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    logger.warning(
+                        "Ignoring corrupted storage_state for site=%s at %s",
+                        self.site,
+                        self._storage_state_path,
+                    )
+
+            self._context = await self._browser.new_context(storage_state=storage_state)
+            self._context.set_default_navigation_timeout(self._nav_timeout_ms)
+            self._context.set_default_timeout(self._nav_timeout_ms)
+        except Exception:
+            await self.close()
+            raise
 
     async def close(self) -> None:
         # Best-effort at every step: close() is also how restart() recovers from a
@@ -95,19 +120,18 @@ class BrowserSession:
                 logger.debug("browser.close() failed for site=%s (already dead?)", self.site, exc_info=True)
             self._browser = None
         if self._playwright is not None:
-            await self._playwright.stop()
-            self._playwright = None
+            try:
+                await self._playwright.stop()
+            except Exception:
+                logger.debug("playwright.stop() failed for site=%s", self.site, exc_info=True)
+            finally:
+                self._playwright = None
 
     async def save_storage_state(self) -> None:
         if self._context is None:
             return
         state = await self._context.storage_state()
-        self._state_dir.mkdir(parents=True, exist_ok=True)
-        self._storage_state_path.write_text(json.dumps(state))
-        try:
-            self._storage_state_path.chmod(0o600)
-        except OSError:
-            pass  # best effort; not fatal on filesystems without POSIX permissions
+        atomic_write_text(self._storage_state_path, json.dumps(state), mode=0o600)
 
     async def is_connected(self) -> bool:
         return self._browser is not None and self._browser.is_connected()

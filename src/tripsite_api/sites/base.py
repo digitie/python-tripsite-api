@@ -15,7 +15,14 @@ from typing import ClassVar, NoReturn
 from playwright.async_api import Page
 
 from ..browser import BrowserSession
-from ..config import Credentials, LoginThrottle, Settings
+from ..config import (
+    Credentials,
+    LoginThrottle,
+    Settings,
+    atomic_write_bytes,
+    atomic_write_text,
+    validate_path_token,
+)
 from ..errors import LoginRequiredError, ScrapeStructureError
 from ..models import Reservation
 
@@ -27,14 +34,18 @@ logger = logging.getLogger(__name__)
 # is a site that itself mirrors input values onto attributes (some custom JS
 # components do), or toggles a password field's `type` to "text" (show-password),
 # which is why this also matches on autocomplete/name/id, not just type="password".
-_MASK_PASSWORD_JS = """() => {
+_MASK_PASSWORD_JS = r"""() => {
     const clone = document.documentElement.cloneNode(true);
     const isPasswordish = (el) => {
         if ((el.getAttribute('type') || '').toLowerCase() === 'password') return true;
         const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
         if (autocomplete === 'current-password' || autocomplete === 'new-password') return true;
         const nameOrId = ((el.getAttribute('name') || '') + ' ' + (el.getAttribute('id') || '')).toLowerCase();
-        return nameOrId.includes('password') || nameOrId.includes('passwd');
+        return (
+            nameOrId.includes('password') ||
+            nameOrId.includes('passwd') ||
+            /(^|[\s_-])(pw|pwd|pass)($|[\s_-])/.test(nameOrId)
+        );
     };
     clone.querySelectorAll('input').forEach((el) => {
         if (isPasswordish(el)) {
@@ -64,6 +75,7 @@ class BaseSiteClient(ABC):
         self._throttle = LoginThrottle(self.site_name, settings)
         self._last_query_at: float | None = None
         self._last_result: list[Reservation] | None = None
+        self._last_limit: int | None = None
         # Serializes get_reservations() for THIS client instance. Pass the site's
         # SiteRegistry.lock_for(site) when wiring this up (one client instance per
         # site, as the MCP server does) so it's the same lock the registry hands out
@@ -121,18 +133,25 @@ class BaseSiteClient(ABC):
         two concurrent callers on the same client instance can't both decide the
         cache is stale and both drive the browser/throttle/login at once.
         """
+        if limit is not None and limit <= 0:
+            raise ValueError(f"limit must be a positive integer or None, got {limit!r}.")
+
         async with self._lock:
             now = time.monotonic()
             if (
                 self._last_result is not None
                 and self._last_query_at is not None
                 and now - self._last_query_at < self._settings.min_query_interval_sec
+                and (
+                    self._last_limit is None
+                    or (limit is not None and limit <= self._last_limit)
+                )
             ):
                 logger.debug(
                     "Returning cached reservations for site=%s (within TRIPSITE_MIN_QUERY_INTERVAL_SEC)",
                     self.site_name,
                 )
-                return self._last_result
+                return list(self._last_result[:limit])
 
             page = await self._session.new_page()
             try:
@@ -149,10 +168,13 @@ class BaseSiteClient(ABC):
                     self.MAX_RESERVATIONS_UNBOUNDED,
                 )
                 result = result[: self.MAX_RESERVATIONS_UNBOUNDED]
+            elif limit is not None and len(result) > limit:
+                result = result[:limit]
 
-            self._last_result = result
+            self._last_result = list(result)
+            self._last_limit = limit
             self._last_query_at = time.monotonic()
-            return result
+            return list(result)
 
     async def _get_reservations_with_retry(self, page: Page, *, limit: int | None) -> list[Reservation]:
         if await self.is_logged_in(page):
@@ -186,20 +208,18 @@ class BaseSiteClient(ABC):
         at them. Pass `mask_password=True` from code paths reachable during login() so
         a plaintext password never lands on disk (docs/DESIGN.md section 7).
         """
+        validate_path_token(self.site_name, kind="site")
+        validate_path_token(label, kind="label")
         debug_dir = self._settings.state_dir / "debug" / self.site_name
         debug_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         screenshot_path = debug_dir / f"{stamp}_{label}.png"
         html_path = debug_dir / f"{stamp}_{label}.html"
 
-        await page.screenshot(path=str(screenshot_path), full_page=True)
+        png_bytes = await page.screenshot(full_page=True)
+        atomic_write_bytes(screenshot_path, png_bytes, mode=0o600)
         html = await self._capture_html(page, mask_password=mask_password)
-        html_path.write_text(html, encoding="utf-8")
-        for path in (screenshot_path, html_path):
-            try:
-                path.chmod(0o600)
-            except OSError:
-                pass
+        atomic_write_text(html_path, html, mode=0o600)
 
         return ScrapeStructureError(
             f"Unexpected page structure for site={self.site_name} (label={label}). "

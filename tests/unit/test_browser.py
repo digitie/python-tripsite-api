@@ -6,7 +6,10 @@ crash recovery (docs/DESIGN.md section 6).
 """
 
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 from tripsite_api.browser import BrowserSession
 
@@ -33,8 +36,9 @@ async def test_browser_session_persists_storage_state_across_restarts(tmp_path: 
 
     state_path = tmp_path / "storage_state_yanolja.json"
     assert state_path.exists()
-    assert oct(state_path.stat().st_mode & 0o777) == oct(0o600)
-    saved = json.loads(state_path.read_text())
+    if os.name != "nt":
+        assert oct(state_path.stat().st_mode & 0o777) == oct(0o600)
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
     assert any(c["name"] == "tripsite_test" for c in saved.get("cookies", []))
 
     # A fresh BrowserSession for the same site/state_dir picks the cookie back up.
@@ -70,3 +74,17 @@ async def test_new_page_recovers_after_browser_crashes(tmp_path: Path) -> None:
             await page.close()
     finally:
         await session.close()
+
+
+async def test_browser_session_recovers_from_corrupt_storage_state(tmp_path: Path) -> None:
+    state_path = tmp_path / "storage_state_yanolja.json"
+    state_path.write_text("{corrupt json", encoding="utf-8")
+
+    session = BrowserSession("yanolja", headless=True, state_dir=tmp_path)
+    async with session:
+        assert await session.is_connected() is True
+
+
+def test_browser_session_rejects_path_traversal_site(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        BrowserSession("../evil", headless=True, state_dir=tmp_path)
